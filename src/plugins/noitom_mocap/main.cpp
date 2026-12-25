@@ -6,6 +6,7 @@
 #include <log_bridge/logger.hpp>
 
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -42,6 +43,7 @@ void print_usage(const char* program_name)
               << "  --udp-local-port=N        UDP local listen port (default: 8002)\n"
               << "  --udp-server-host=ADDR    Optional UDP server address\n"
               << "  --udp-server-port=N       Optional UDP server port (default: 8001)\n"
+              << "  --avatar-index=N          Follow only this SDK avatar index (default: automatic)\n"
               << "\nDeviceIO:\n"
               << "  --collection-id=ID        Tensor collection id (default: noitom_mocap)\n"
               << "  --max-flatbuffer-size=N   Max serialized frame size (default: "
@@ -115,6 +117,17 @@ try
         else if (arg.find("--udp-server-port=") == 0)
         {
             config.udp_server_port = parse_u16(arg.substr(18), "--udp-server-port");
+        }
+        else if (arg.starts_with("--avatar-index="))
+        {
+            uint32_t index;
+            const auto end = arg.data() + arg.size();
+            const auto [ptr, error] = std::from_chars(arg.data() + sizeof("--avatar-index=") - 1, end, index);
+            if (error != std::errc{} || ptr != end)
+            {
+                throw std::runtime_error("--avatar-index must be an unsigned 32-bit integer");
+            }
+            config.avatar_index = index;
         }
         else if (arg.find("--collection-id=") == 0)
         {

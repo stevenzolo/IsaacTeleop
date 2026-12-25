@@ -372,16 +372,13 @@ std::vector<MocapApi::MCPAvatarHandle_t> NoitomMocapPlugin::poll_avatars()
     return avatars;
 }
 
-bool NoitomMocapPlugin::handle_avatar(MocapApi::MCPAvatarHandle_t avatar_handle)
+bool NoitomMocapPlugin::handle_avatar(const AvatarSample& sample)
 {
-    uint32_t avatar_index = 0;
-    uint32_t posture_index = 0;
+    const auto [avatar_handle, avatar_index, posture_index] = sample;
     uint32_t posture_hour = 0;
     uint32_t posture_minute = 0;
     uint32_t posture_second = 0;
     uint32_t posture_millisecond = 0;
-    check_mocap(avatar_api_->GetAvatarIndex(&avatar_index, avatar_handle), "GetAvatarIndex");
-    check_mocap(avatar_api_->GetAvatarPostureIndex(&posture_index, avatar_handle), "GetAvatarPostureIndex");
     const MocapApi::EMCPError posture_time_err = avatar_api_->GetAvatarPostureTime(
         &posture_hour, &posture_minute, &posture_second, &posture_millisecond, avatar_handle);
     if (posture_time_err == MocapApi::Error_None)
@@ -504,11 +501,14 @@ bool NoitomMocapPlugin::handle_avatar(MocapApi::MCPAvatarHandle_t avatar_handle)
     visit_joint(root_joint, make_identity_xr_pose());
 
     frame_.all_joint_poses_tracked = std::all_of(seen.begin(), seen.end(), [](bool value) { return value; });
-    if (!logged_first_avatar_frame_)
+    if (!active_avatar_)
     {
         logger_->info("first avatar frame={} posture={} valid_full_body_joints={}/{}", avatar_index, posture_index,
                       std::count(seen.begin(), seen.end(), true), static_cast<int>(core::BodyJoint_NUM_JOINTS));
-        logged_first_avatar_frame_ = true;
+    }
+    else if (*active_avatar_ != avatar_index)
+    {
+        logger_->info("Switched Noitom avatar from {} to {} at posture {}", *active_avatar_, avatar_index, posture_index);
     }
     return true;
 }
@@ -518,14 +518,14 @@ bool NoitomMocapPlugin::update()
     try
     {
         auto events = poll_events();
-        bool should_push = false;
+        std::vector<MocapApi::MCPAvatarHandle_t> handles;
 
         for (const auto& event : events)
         {
             switch (event.eventType)
             {
             case MocapApi::MCPEvent_AvatarUpdated:
-                should_push = handle_avatar(event.eventData.motionData.avatarHandle) || should_push;
+                handles.push_back(event.eventData.motionData.avatarHandle);
                 break;
             case MocapApi::MCPEvent_Error:
             {
@@ -546,16 +546,45 @@ bool NoitomMocapPlugin::update()
             }
         }
 
-        if (!should_push)
+        const bool polling = handles.empty();
+        if (polling)
         {
-            for (auto avatar_handle : poll_avatars())
+            handles = poll_avatars();
+        }
+
+        constexpr int64_t switch_delay_ns = 100'000'000;
+        const auto now = core::os_monotonic_now_ns();
+        std::optional<AvatarSample> selected;
+        for (auto handle : handles)
+        {
+            AvatarSample sample{ handle };
+            check_mocap(avatar_api_->GetAvatarIndex(&sample.index, handle), "GetAvatarIndex");
+            if (config_.avatar_index && sample.index != *config_.avatar_index)
             {
-                should_push = handle_avatar(avatar_handle) || should_push;
+                continue;
+            }
+            check_mocap(avatar_api_->GetAvatarPostureIndex(&sample.posture, handle), "GetAvatarPostureIndex");
+
+            // MocapApi retains inactive avatars. A first poll only establishes a baseline.
+            // Compare for equality because HDS playback can loop back to a lower index.
+            auto [it, inserted] = last_postures_.try_emplace(handle, sample.posture);
+            const bool fresh = inserted ? !polling : it->second != sample.posture;
+            it->second = sample.posture;
+            if (!fresh)
+            {
+                continue;
+            }
+            if (sample.index == active_avatar_ ||
+                (!selected && (!active_avatar_ || now - last_publish_ns_ >= switch_delay_ns)))
+            {
+                selected = sample;
             }
         }
 
-        if (should_push)
+        if (selected && handle_avatar(*selected))
         {
+            active_avatar_ = selected->index;
+            last_publish_ns_ = now;
             const int64_t sample_time_ns = core::os_monotonic_now_ns();
             const int64_t raw_device_time_ns =
                 latest_sample_time_raw_device_clock_ns_ == 0 ? sample_time_ns : latest_sample_time_raw_device_clock_ns_;

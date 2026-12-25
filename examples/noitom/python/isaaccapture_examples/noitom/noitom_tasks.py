@@ -10,6 +10,7 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import gymnasium as gym
 import numpy as np
@@ -19,17 +20,18 @@ from scipy.spatial.transform import Rotation
 from isaaclab.utils.configclass import configclass
 
 try:
-    from isaaclab_tasks.contrib.locomanip_pick_place.locomanipulation_g1_env_cfg import (
+    from isaaclab_tasks.manager_based.locomanipulation.pick_place.locomanipulation_g1_env_cfg import (
         LocomanipulationG1EnvCfg,
     )
 except ModuleNotFoundError as exc:
     if exc.name not in {
-        "isaaclab_tasks.contrib",
-        "isaaclab_tasks.contrib.locomanip_pick_place",
-        "isaaclab_tasks.contrib.locomanip_pick_place.locomanipulation_g1_env_cfg",
+        "isaaclab_tasks.manager_based",
+        "isaaclab_tasks.manager_based.locomanipulation",
+        "isaaclab_tasks.manager_based.locomanipulation.pick_place",
+        "isaaclab_tasks.manager_based.locomanipulation.pick_place.locomanipulation_g1_env_cfg",
     }:
         raise
-    from isaaclab_tasks.manager_based.locomanipulation.pick_place.locomanipulation_g1_env_cfg import (
+    from isaaclab_tasks.contrib.locomanip_pick_place.locomanipulation_g1_env_cfg import (
         LocomanipulationG1EnvCfg,
     )
 from isaaccapture.schema import (
@@ -63,6 +65,7 @@ from .noitom_reference_draw import (
     ReferenceSkeletonLengths,
     aligned_reference_skeleton_from_frame,
 )
+from .waist import configure_waist
 
 TASK_ID = "Isaac-PickPlace-Locomanipulation-G1-Noitom-Abs-v0"
 
@@ -260,12 +263,15 @@ def _noitom_settings_from_env() -> NoitomG1Settings:
             "NOITOM_IK_CONFIG", defaults.retargeting.ik_config_path
         ),
     )
+    auto_launch = _env_bool("NOITOM_MOCAP_AUTO_LAUNCH", defaults.plugin_auto_launch)
+    collection_id = defaults.collection_id
+    if auto_launch and not os.getenv("SOMA_MOTION"):
+        # OpenXR can retain a previous publisher's last sample across task launches.
+        collection_id = f"{collection_id}_{uuid4().hex[:16]}"
     return replace(
         defaults,
-        plugin_auto_launch=_env_bool(
-            "NOITOM_MOCAP_AUTO_LAUNCH",
-            defaults.plugin_auto_launch,
-        ),
+        plugin_auto_launch=auto_launch,
+        collection_id=collection_id,
         orientation_debug=_env_bool(
             "NOITOM_ORIENTATION_DEBUG", defaults.orientation_debug
         ),
@@ -304,17 +310,24 @@ def _noitom_plugin_configs(settings: NoitomG1Settings) -> list[PluginConfig]:
             "(`pip install -e`) from a checkout, run `cmake --install build` there, "
             "or set NOITOM_MOCAP_AUTO_LAUNCH=0 for a manually started plugin."
         )
+    args = [f"--collection-id={settings.collection_id}"]
+    if host := os.getenv("NOITOM_HOST"):
+        args.extend(["--protocol=tcp", f"--host={host}"])
+    if port := os.getenv("NOITOM_PORT"):
+        if not 1 <= int(port) <= 65535:
+            raise ValueError("NOITOM_PORT must be between 1 and 65535")
+        args.append(f"--port={port}")
     return [
-        # Noitom plugin launch arguments live in src/plugins/noitom_mocap/plugin.yaml.
         PluginConfig(
             plugin_name=_NOITOM_PLUGIN_NAME,
             plugin_root_id=_NOITOM_PLUGIN_ROOT_ID,
             search_paths=search_paths,
+            plugin_args=args,
         )
     ]
 
 
-# Waist joints stay in IK; clip targets slightly inside URDF hard stops (not fixed narrow ranges).
+# Only original mode includes waist joints in the Pink solve.
 _WAIST_JOINT_NAMES = frozenset(
     {"waist_yaw_joint", "waist_roll_joint", "waist_pitch_joint"}
 )
@@ -968,27 +981,29 @@ class NoitomLocomanipulationG1EnvCfg(LocomanipulationG1EnvCfg):
                 f"offset={_fmt_vec(robot_world_offset)}"
             )
         # Fixed-root upper-body teleoperation: the inherited Agile term must be
-        # removed before managers are instantiated, while waist remains in Pink.
+        # removed before managers are instantiated.
         fixed_root = not _env_bool("NOITOM_FREE_ROOT", False)
-        self.scene.robot.spawn.articulation_props.fix_root_link = fixed_root
+        spawn = self.scene.robot.spawn
+        if hasattr(spawn.articulation_props, "fix_root_link"):
+            spawn.articulation_props.fix_root_link = fixed_root
+        else:
+            spawn.fix_root_link = fixed_root
         self.actions.lower_body_joint_pos = None
         self.observations.lower_body_policy = None
-        if os.getenv("SOMA_RETARGETER_PYTHON"):
-            from isaaclab.envs.mdp import JointPositionActionCfg
-            from isaaccapture.retargeters.G1.soma_newton import G1_UPPER_JOINTS
+        soma = bool(os.getenv("SOMA_X_ROOT") or os.getenv("SOMA_MOTION"))
+        if soma:
+            from .soma_pink import pink_tasks, soma_action_class
 
-            if not os.getenv("SOMA_X_ROOT"):
-                raise ValueError("SOMA_RETARGETER_PYTHON requires SOMA_X_ROOT")
-            self.actions.upper_body_ik = JointPositionActionCfg(
-                asset_name="robot",
-                joint_names=G1_UPPER_JOINTS,
-                preserve_order=True,
-                use_default_offset=False,
+            ik = self.actions.upper_body_ik
+            ik.class_type = soma_action_class(_WAIST_HARD_LIMIT_MARGIN_RAD)
+            ik.controller.fail_on_joint_limit_violation = False
+            ik.controller.variable_input_tasks = pink_tasks(
+                _PINK_PELVIS_LINK.removesuffix("pelvis"),
+                settings.use_arm_ik_frame_tasks,
             )
-            action_dim = len(G1_UPPER_JOINTS)
         else:
             # Pink IK: wrists plus an orientation-only torso task, with optional
-            # elbow/shoulder position tasks. Root stays fixed while waist remains in IK.
+            # elbow/shoulder position tasks. The waist mode is applied below.
             _configure_noitom_pink_ik(
                 self,
                 use_arm_frames=settings.use_arm_ik_frame_tasks,
@@ -1002,9 +1017,11 @@ class NoitomLocomanipulationG1EnvCfg(LocomanipulationG1EnvCfg):
                 wrist_yaw_limit_deg=settings.wrist_yaw_limit_deg,
                 ik_config_path=settings.retargeting.ik_config_path,
             )
-            action_dim = g1_action_dim(
-                use_arm_ik_frame_tasks=settings.use_arm_ik_frame_tasks
-            )
+        waist_mode = os.getenv("NOITOM_WAIST_MODE", "stable")
+        configure_waist(self, waist_mode, soma)
+        action_dim = g1_action_dim(
+            use_arm_ik_frame_tasks=settings.use_arm_ik_frame_tasks
+        )
         self.isaac_teleop.teleoperation_active_default = (
             settings.teleoperation_active_default
         )
@@ -1013,7 +1030,7 @@ class NoitomLocomanipulationG1EnvCfg(LocomanipulationG1EnvCfg):
         print(
             f"NoitomG1Env: root_fixed={int(fixed_root)} "
             "leg_action=disabled "
-            f"action_dim={action_dim}"
+            f"action_dim={action_dim} waist_mode={waist_mode}"
         )
 
 
@@ -1385,7 +1402,7 @@ def build_noitom_g1_locomanipulation_pipeline(
     if clip or sdk:
         if not sdk:
             raise ValueError("SOMA_MOTION requires SOMA_X_ROOT")
-        from isaaccapture.retargeters.G1.soma_to_g1 import SomaToG1
+        from .soma_pink import SomaPinkTargets
         from isaaccapture.retargeters.soma import SomaMotion, SomaSkeleton
         from isaaccapture.retargeters.soma.nodes import FullBodyToSoma, SomaPlayback
 
@@ -1409,23 +1426,17 @@ def build_noitom_g1_locomanipulation_pipeline(
             source = FullBodyToSoma(
                 skeleton, check_continuity=True, t_pose_axes=True
             ).connect({"body": body.output("full_body")})
-        if solver_python := os.getenv("SOMA_RETARGETER_PYTHON"):
-            from isaaccapture.retargeters.G1.soma_newton import SomaToNewtonG1
-
-            action = SomaToNewtonG1(
-                solver_python,
-                settings.enable_motion,
-                _env_float("NOITOM_RIGHT_PALM_ROLL_DEG", 0.0),
-                right_palm_pitch_deg=_env_float("NOITOM_RIGHT_PALM_PITCH_DEG", 0.0),
-                right_palm_yaw_deg=_env_float("NOITOM_RIGHT_PALM_YAW_DEG", 0.0),
-            )
-        else:
-            action_type = G1LocomanipulationAction(
+        targets = SomaPinkTargets(
+            G1LocomanipulationAction(
                 use_arm_ik_frame_tasks=settings.use_arm_ik_frame_tasks
-            )
-            action = SomaToG1(settings.retargeting, action_type, settings.enable_motion)
-        graph = action.connect({"soma": source.output("soma")})
-        return OutputCombiner({_ACTION_OUTPUT: graph.output("action")})
+            ),
+            settings.use_arm_ik_frame_tasks,
+            settings.enable_motion,
+            stable=os.getenv("NOITOM_WAIST_MODE", "stable") == "stable",
+        ).connect({"soma": source.output("soma")})
+        return OutputCombiner(
+            {_ACTION_OUTPUT: targets.output("action"), "pose": source.output("soma")}
+        )
     source = NoitomG1ActionSource(settings=settings)
     return OutputCombiner({_ACTION_OUTPUT: source.output(_ACTION_OUTPUT)})
 

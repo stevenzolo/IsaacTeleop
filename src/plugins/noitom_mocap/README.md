@@ -19,6 +19,13 @@ MCAP timestamps use the local monotonic clock for local/common time fields and
 the Noitom avatar posture timestamp for the raw device clock when the SDK
 provides it.
 
+## Avatar selection
+
+The plugin follows one avatar at a time. After 100 ms without a new posture
+from that avatar, another updating avatar can take over. Polling ignores cached
+poses until their posture index changes, including when playback loops.
+Use `--avatar-index=N` to pin the SDK avatar index and disable automatic switching.
+
 ## Build
 
 The SDK is fetched from `https://github.com/pnmocap/MocapApi`; it is not checked

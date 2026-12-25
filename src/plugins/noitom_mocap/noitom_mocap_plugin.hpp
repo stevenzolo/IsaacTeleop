@@ -11,7 +11,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace core
@@ -40,6 +42,7 @@ struct NoitomMocapPluginConfig
     uint16_t udp_local_port = 8002;
     std::string udp_server_host;
     uint16_t udp_server_port = 8001;
+    std::optional<uint32_t> avatar_index;
     std::string collection_id = "noitom_mocap";
     size_t max_flatbuffer_size = DEFAULT_NOITOM_MOCAP_MAX_FLATBUFFER_SIZE;
 };
@@ -61,7 +64,13 @@ private:
     void close_mocap();
     std::vector<MocapApi::MCPEvent_t> poll_events();
     std::vector<MocapApi::MCPAvatarHandle_t> poll_avatars();
-    bool handle_avatar(MocapApi::MCPAvatarHandle_t avatar_handle);
+    struct AvatarSample
+    {
+        MocapApi::MCPAvatarHandle_t handle;
+        uint32_t index;
+        uint32_t posture;
+    };
+    bool handle_avatar(const AvatarSample& sample);
     void ensure_pusher(size_t flatbuffer_size);
     void push_frame(int64_t sample_time_local_common_clock_ns, int64_t sample_time_raw_device_clock_ns);
 
@@ -82,7 +91,9 @@ private:
     MocapApi::MCPApplicationHandle_t application_handle_ = 0;
     bool application_open_ = false;
     bool warned_no_avatars_ = false;
-    bool logged_first_avatar_frame_ = false;
+    std::unordered_map<MocapApi::MCPAvatarHandle_t, uint32_t> last_postures_;
+    std::optional<uint32_t> active_avatar_;
+    int64_t last_publish_ns_ = 0;
 
     core::FullBodyPoseT frame_;
     int64_t latest_sample_time_raw_device_clock_ns_ = 0;
